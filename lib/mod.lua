@@ -44,8 +44,17 @@ local MOD_STATE = {
   dev_rpn_v_lsb = {},
 
   log = {
+    sysex = true,
+    cc = true,
+    cc14 = true,
+    rpn = true,
+    nrpn = true,
+    active_sense = false,
     pgm_dump = false,
     unknown_sysex = false,
+    -- log partial messages?
+    sysex_parts = false,
+    cc_parts = false,
   }
 }
 
@@ -221,18 +230,98 @@ end
 -- -------------------------------------------------------------------------
 -- midi plumbing
 
+-- NB: `dev` is of the type of `midi.vports[]`, not `midi.vports[].device`
+
+local IN = "<-"
+local OUT = "->"
+
+local function get_dev_id(dev)
+  -- REVIEW: ensure dev_id is unique (to support multiple devices w/ same name)
+  -- use `device.port` + `device.name` lo
+  -- could maybe use `device.id`
+  return dev.name
+end
+
+local function log_event_verbose(dir, dev, event_type, d, part)
+  if part == nil then
+    part = ""
+  else
+    part = " (" .. part .. ")"
+  end
+
+  -- local dev_id = get_dev_id(dev)
+  local dev_id = dev.name .. " (#" .. dev.device.port .. ")"
+
+  d_sfx = ""
+  if d ~= nil and event_type ~= 'sysex' then
+    d_sfx = " - " .. inspect(d)
+  end
+
+  print(dir .. " " .. dev_id .. " - " .. event_type .. part .. d_sfx)
+  if event_type == 'sysex' then
+    midiutil.print_byte_array_midiox(d)
+  end
+end
+
+local function log_event_compact(dir, dev, event_type, d, part)
+  if part == nil then
+    part = ""
+  else
+    part = " (" .. part .. ")"
+  end
+
+  -- local dev_id = get_dev_id(dev)
+  local dev_id = dev.name .. " (#" .. dev.device.port .. ")"
+
+  local ch = ""
+  if d ~= nil and d.ch ~= nil then
+    ch = " - ch #" .. d.ch
+  end
+
+  local d_sfx = ""
+  if tab.contains({'note_on', 'note_off'}, event_type) then
+    d_sfx = d_sfx .. " #" .. d.note .. " - vel = " .. d.vel
+  elseif event_type == 'cc' then
+    d_sfx = d_sfx .. " #" .. d.cc .. " = " .. d.val
+  elseif event_type == 'program_change' then
+    d_sfx = d_sfx .. " #" .. d.val
+  elseif event_type == 'sysex' then
+    -- pass
+  else
+    d_sfx = d_sfx .. " - " .. inspect(d)
+  end
+
+  print(dir .. " " .. dev_id .. ch .. " - " .. event_type .. part .. d_sfx)
+  if event_type == 'sysex' then
+    midiutil.print_byte_array_midiox(d)
+  end
+end
+
+local function log_event(dir, dev, event_type, d, part)
+  if MOD_STATE.log[event_type] == false then
+    return
+  end
+
+  if part ~= nil and MOD_STATE.log[event_type .. '_parts'] == false then
+    return
+  end
+
+  -- log_event_verbose(dir, dev, event_type, d, part)
+  log_event_compact(dir, dev, event_type, d, part)
+end
+
 local function midi_event(MOD_STATE, dev, data)
   local d = midi.to_msg(data)
 
   if #data == 1 and data[1] == 0xfe then
     -- "Active Sense" message. keepalive of sorts.
-    -- Roland & Korg devices love that...
+    -- Roland & Korg devices love to spam that...
     -- http://midi.teragonaudio.com/tech/midispec/sense.htm
+    log_event(IN, dev, 'active_sense')
     return
   end
 
-  -- TODO: use device port (or device name + device port) in order to support multiple devices w/ same name
-  local dev_id = dev.name
+  local dev_id = get_dev_id(dev)
 
   -- --------------------------------
   -- sysex / (n)rpn reassembly
@@ -244,9 +333,6 @@ local function midi_event(MOD_STATE, dev, data)
   local nrpn = nil
 
   if MOD_STATE.dev_sysex_dump_on[dev_id] then
-    -- print("-> sysex (cont.)")
-    -- midiutil.print_byte_array_midiox(data)
-
     for _, b in pairs(data) do
       table.insert(MOD_STATE.dev_sysex_payload[dev_id], b)
       if b == 0xf7 then
@@ -254,6 +340,8 @@ local function midi_event(MOD_STATE, dev, data)
         MOD_STATE.dev_sysex_dump_on[dev_id] = false
       end
     end
+    local part = has_done_sysex and "end" or "cont."
+    log_event(IN, dev, 'sysex', data, part)
   elseif d.type == 'sysex' then
     -- print("-> sysex")
     -- midiutil.print_byte_array_midiox(data)
@@ -266,8 +354,10 @@ local function midi_event(MOD_STATE, dev, data)
         MOD_STATE.dev_sysex_dump_on[dev_id] = false
       end
     end
+    if not has_done_sysex then
+      log_event(IN, dev, 'sysex', data, 'start')
+    end
   elseif d.type == 'cc' then
-
     local should_parse_rpn = hwutils.should_parse_rpn(dev, d.ch, MOD_STATE.hw_map, MOD_STATE.hw_rpn_map)
     local should_parse_nrpn = hwutils.should_parse_nrpn(dev, d.ch, MOD_STATE.hw_map, MOD_STATE.hw_nrpn_map)
 
@@ -277,43 +367,54 @@ local function midi_event(MOD_STATE, dev, data)
       MOD_STATE.dev_rpn_p_lsb[dev.name] = MOD_STATE.dev_rpn_p_lsb[dev.name] or {}
       MOD_STATE.dev_rpn_v_msb[dev.name] = MOD_STATE.dev_rpn_v_msb[dev.name] or {}
       MOD_STATE.dev_rpn_v_lsb[dev.name] = MOD_STATE.dev_rpn_v_lsb[dev.name] or {}
+    else
+      -- regular CC
+      log_event(IN, dev, d.type, d)
     end
 
     if should_parse_rpn and tab.contains({101, 100}, d.cc) then
       MOD_STATE.dev_rpn_mode[dev.name][d.ch] = 'rpn'
       if d.cc == 101 then
         MOD_STATE.dev_rpn_p_msb[dev.name][d.ch] = d.val
+        log_event(IN, dev, 'rpn', d, 'k msb')
       elseif d.cc == 100 then
         MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch] = d.val
+        log_event(IN, dev, 'rpn', d, 'k lsb')
       end
     elseif should_parse_nrpn and tab.contains({99, 98}, d.cc) then
       MOD_STATE.dev_rpn_mode[dev.name][d.ch] = 'nrpn'
       if d.cc == 99 then
         MOD_STATE.dev_rpn_p_msb[dev.name][d.ch] = d.val
+        log_event(IN, dev, 'nrpn', d, 'k msb')
       elseif d.cc == 98 then
         MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch] = d.val
+        log_event(IN, dev, 'nrpn', d, 'k lsb')
       end
     elseif (should_parse_rpn or should_parse_nrpn) and tab.contains({6, 38}, d.cc) then
+      local rpn_mode = MOD_STATE.dev_rpn_mode[dev.name][d.ch]
       if d.cc == 6 then
         MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] = d.val
+        log_event(IN, dev, rpn_mode or "(?)rpn", d, 'v msb')
       elseif d.cc == 38 then
         MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch] = d.val
         local got_complete_sequence = ( MOD_STATE.dev_rpn_p_msb[dev.name][d.ch]
                                         and MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch]
                                         and MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] )
-        if MOD_STATE.dev_rpn_mode[dev.name][d.ch] == 'rpn' then
+        if rpn_mode == 'rpn' then
           has_done_rpn = got_complete_sequence
-        elseif MOD_STATE.dev_rpn_mode[dev.name][d.ch] == 'nrpn' then
+        elseif rpn_mode == 'nrpn' then
           has_done_nrpn = got_complete_sequence
         else
+          -- NB: not supposed to happen, unless events got dropped/scrambled
           print(MOD_NAME .. ' - WARN - ' .. "done parsing (N)RPN value but don't know which kind it is.")
         end
+        log_event(IN, dev, rpn_mode or "(?)rpn", d, 'v lsb')
       end
     end
   elseif d.type then
-    print("<- "..d.type.." - "..inspect(d))
+    log_event(IN, dev, d.type, d)
   else
-    print("<- UNKNOWN - data="..inspect(data))
+    log_event(IN, dev, 'UNKNOWN', data)
   end
 
   if has_done_sysex then
@@ -321,6 +422,7 @@ local function midi_event(MOD_STATE, dev, data)
       type = 'sysex',
       raw = MOD_STATE.dev_sysex_payload[dev_id],
     }
+    log_event(IN, dev, 'sysex', MOD_STATE.dev_sysex_payload[dev_id])
   elseif has_done_rpn then
     rpn = {
       type = 'rpn',
@@ -328,6 +430,7 @@ local function midi_event(MOD_STATE, dev, data)
       rpn = (MOD_STATE.dev_rpn_p_msb[dev.name][d.ch] << 7) + MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch],
       val = (MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] << 7) + MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch],
     }
+    log_event(IN, dev, 'rpn', rpn)
     MOD_STATE.dev_rpn_mode[dev.name][d.ch]  = nil
     MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] = nil
     MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch] = nil
@@ -338,6 +441,7 @@ local function midi_event(MOD_STATE, dev, data)
       nrpn = (MOD_STATE.dev_rpn_p_msb[dev.name][d.ch] << 7) + MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch],
       val = (MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] << 7) + MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch],
     }
+    log_event(IN, dev, 'nrpn', nrpn)
     MOD_STATE.dev_rpn_mode[dev.name][d.ch]  = nil
     MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] = nil
     MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch] = nil
@@ -348,6 +452,7 @@ local function midi_event(MOD_STATE, dev, data)
       cc14 = {}, -- TODO: set it!
       val = (MOD_STATE.dev_cc14_v_msb[dev.name] << 7) + MOD_STATE.dev_cc14_v_lsb[dev.name],
     }
+    log_event(IN, dev, 'cc14', cc14)
   end
 
   if MOD_STATE.dev_sysex_dump_on[dev_id] then
