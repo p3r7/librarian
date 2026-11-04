@@ -435,7 +435,7 @@ local function midi_event(MOD_STATE, dev, data)
     MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] = nil
     MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch] = nil
   elseif has_done_nrpn then
-    nrnp = {
+    nrpn = {
       type = 'nrpn',
       ch = d.ch,
       nrpn = (MOD_STATE.dev_rpn_p_msb[dev.name][d.ch] << 7) + MOD_STATE.dev_rpn_p_lsb[dev.name][d.ch],
