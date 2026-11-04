@@ -13,10 +13,11 @@ end
 
 function binutils.ensure_14bits_as_val(v)
   if type(v) == 'table' then
-    return v[1] << 7 + v[2]
+    return (v[1] << 7) + v[2]
   end
   return v
 end
+
 
 -- ------------------------------------------------------------------------
 
