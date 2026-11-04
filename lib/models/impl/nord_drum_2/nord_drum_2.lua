@@ -200,7 +200,7 @@ nd2.VOICE_PARAM_PROPS = {
   tone_pitch = {
     disp = "Tone Pitch",
     cc14 = {63, 31},
-    max = nd2_fmt.CC14_RESOLUTION,
+    max = nd2.CC14_RESOLUTION,
     cs = controlspec.def{
       min = 0.0,
       max = 127.5,
@@ -314,9 +314,30 @@ nd2.VOICE_PARAM_PROPS = {
   fx_echo_bpm = {
     disp = "Echo BPM",
     cc14 = {29, 61},
-    max = nd2_fmt.CC14_RESOLUTION,
+    max = nd2.CC14_RESOLUTION,
   },
 }
+
+-- NB: `infn` is the inverse of `outfn`: converts a received midi value into a norns param value
+-- for `opts` params, it picks the option whose midi value is the closest to the received one
+local function opts_infn(opts, outfn)
+  return function(midi_v)
+    local best_i, best_dist = 1, math.huge
+    for i=1,#opts do
+      local dist = math.abs(outfn(i) - midi_v)
+      if dist < best_dist then
+        best_i, best_dist = i, dist
+      end
+    end
+    return best_i
+  end
+end
+
+for _, pp in pairs(nd2.VOICE_PARAM_PROPS) do
+  if pp.opts and pp.outfn and not pp.infn then
+    pp.infn = opts_infn(pp.opts, pp.outfn)
+  end
+end
 
 
 -- ------------------------------------------------------------------------
