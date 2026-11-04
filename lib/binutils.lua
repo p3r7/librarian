@@ -42,7 +42,7 @@ end
 -- extract consecutive bits in `byte`
 -- NB: `from` is included and `to` is excluded
 function binutils.bits_in_byte(byte, from, to)
-  binutils.bits_in_byte_0(byte, from-1, to-1)
+  return binutils.bits_in_byte_0(byte, from-1, to and (to-1) or nil)
 end
 
 function binutils.bits_in_byte_0(byte, from, to)
