@@ -64,6 +64,16 @@ function paramutils.set(hw, p, pp, val)
   end
 end
 
+-- NB: maps are keyed by `ch` then by cc / cc14 / rpn / nrpn id, and point to:
+--   { p = <param>, p_id = <norns param id>, pp = <param props>, hw = <(sub-)hw it was registered on> }
+-- if several params share the same ch + id (e.g. the 2 timbres of the MS2000), the last registered wins
+-- and it's up to the hw to disambiguate
+local function register_in_map(og_hw, map_name, ch, id, entry)
+  og_hw[map_name] = og_hw[map_name] or {}
+  og_hw[map_name][ch] = og_hw[map_name][ch] or {}
+  og_hw[map_name][ch][id] = entry
+end
+
 function paramutils.add_param(hw, paramprops, p,
                               action)
   local og_hw = actual_hw(hw)
@@ -101,18 +111,16 @@ function paramutils.add_param(hw, paramprops, p,
     fmt = hw.default_fmt
   end
 
+  local map_ch = pp.ch or hw.ch
+  local map_entry = { p = p, p_id = p_id, pp = pp, hw = hw }
   if pp.cc then
-    og_hw.cc_param_map = og_hw.cc_param_map or {}
-    og_hw.cc_param_map[pp.cc] = p
+    register_in_map(og_hw, 'cc_param_map', map_ch, pp.cc, map_entry)
   elseif pp.cc14 then
-    og_hw.cc14_param_map = og_hw.cc14_param_map or {}
-    og_hw.cc14_param_map[binutils.ensure_14bits_as_val(pp.cc14)] = p
+    register_in_map(og_hw, 'cc14_param_map', map_ch, binutils.ensure_14bits_as_val(pp.cc14), map_entry)
   elseif pp.rpn then
-    og_hw.rpn_param_map = og_hw.rpn_param_map or {}
-    og_hw.rpn_param_map[pp.rpn] = p
+    register_in_map(og_hw, 'rpn_param_map', map_ch, binutils.ensure_14bits_as_val(pp.rpn), map_entry)
   elseif pp.nrpn then
-    og_hw.nrpn_param_map = og_hw.nrpn_param_map or {}
-    og_hw.nrpn_param_map[pp.nrpn] = p
+    register_in_map(og_hw, 'nrpn_param_map', map_ch, binutils.ensure_14bits_as_val(pp.nrpn), map_entry)
   end
 
   local hide = false
