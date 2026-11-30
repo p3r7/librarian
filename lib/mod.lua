@@ -45,6 +45,8 @@ local MOD_STATE = {
 
   log = {
     sysex = true,
+    -- NB: the full bytes of the sysex messages
+    sysex_raw = false,
     cc = true,
     cc14 = true,
     rpn = true,
@@ -286,13 +288,13 @@ local function log_event_compact(dir, dev, event_type, d, part)
   elseif event_type == 'program_change' then
     d_sfx = d_sfx .. " #" .. d.val
   elseif event_type == 'sysex' then
-    -- pass
+    d_sfx = d_sfx .. " (" .. #d .. " bytes)"
   else
     d_sfx = d_sfx .. " - " .. inspect(d)
   end
 
   print(dir .. " " .. dev_id .. ch .. " - " .. event_type .. part .. d_sfx)
-  if event_type == 'sysex' then
+  if event_type == 'sysex' and MOD_STATE.log.sysex_raw then
     midiutil.print_byte_array_midiox(d)
   end
 end
