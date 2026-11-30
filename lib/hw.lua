@@ -193,8 +193,9 @@ function Hw:register_params()
   if supports_pgm_change then
     params:set_action(self.fqid .. '_pgm',
                       function(pgm_id)
-                        midiutil.send_pgm_change(self.midi_device, self.ch, pgm)
-                        self.pgm = pgm
+                        -- NB: the norns param is 1-based, the device value 0-based
+                        midiutil.send_pgm_change(self.midi_device, self.ch, pgm_id - 1)
+                        self.pgm = pgm_id
     end)
   end
 
