@@ -100,30 +100,21 @@ end
 -- ------------------------------------------------------------------------
 -- helpers
 
+-- NB: the clone falls back to its parent for anything not set on it
+-- (methods, `midi_device`, `supports_*`, `default_fmt`, param maps registered later...)
+--
+-- REVIEW: param maps (`cc_param_map`...) are still the parent's, keyed by cc/nrpn only
+-- indeed, case of a device that listens to several channel, w/ same CC numbers...
 function hwutils.cloned(hw)
-  return {
+  local clone = {
     parent = hw,
+    child_hw = {},
 
     id = hw.id,
     fqid = hw.fqid,
-    display_name = hw.display_name,
-
-    midi_device = hw.midi_device,
     ch = hw.ch,
-
-    supports_all_notes_off = hw.supports_all_notes_off,
-    supports_notes_off = hw.supports_notes_off,
-
-    default_fmt = hw.default_fmt,
-
-    -- REVIEW: maybe it's saner to have sub-hw w/ separate maps
-    -- indeed, case of a device that listens to several channel, w/ channel same CC numbers...
-    -- -> but we only have 1 global `HW:midi_event` fn, so it's up to the device to then route according to the received channel?
-    cc_param_map = hw.cc_param_map,
-    cc14_param_map = hw.cc14_param_map,
-    rpn_param_map = hw.rpn_param_map,
-    nrpn_param_map = hw.nrpn_param_map,
   }
+  return setmetatable(clone, {__index = hw})
 end
 
 function hwutils.og(hw)
@@ -154,15 +145,17 @@ function hwutils.hw_cc14_map(hw_list)
   return m
 end
 
+-- ch -> cc14 -> hw[]
 function hwutils.cc14_hw_map(hw_list)
   local m = {}
   for _, hw in ipairs(hw_list) do
     if hw.cc14_param_map then
-      for cc14, _param in pairs(hw.cc14_param_map) do
-        if not m[cc14] then
-          m[cc14] = {}
+      for ch, ch_map in pairs(hw.cc14_param_map) do
+        m[ch] = m[ch] or {}
+        for cc14, _entry in pairs(ch_map) do
+          m[ch][cc14] = m[ch][cc14] or {}
+          table.insert(m[ch][cc14], hw)
         end
-        table.insert(m[cc14], hw)
       end
     end
   end
@@ -199,32 +192,44 @@ function hwutils.hw_matched_dev(hw, dev)
                 and not tab.contains(IGNORED_MIDI_DEVS, dev.name) ) )
 end
 
-function hwutils.should_parse_rpn(dev, ch, hw_map, hw_rpn_map)
-  for hw_fqid, _ in pairs(hw_rpn_map) do
+-- NB: `hw_rpn_map` / `hw_nrpn_map` are `fqid -> ch -> id` maps (see `paramutils.add_param`)
+
+local function should_parse_ch_map(dev, ch, hw_map, hw_ch_map)
+  if hw_ch_map == nil then
+    return false
+  end
+  for hw_fqid, ch_map in pairs(hw_ch_map) do
     local hw = hw_map[hw_fqid]
-    if hw.ch == ch
+    if ch_map[ch] ~= nil
       and hwutils.hw_matched_dev(hw, dev) then
       return true
     end
   end
+  return false
 end
 
-function hwutils.listens_for_rpn(hw, hw_rpn_map)
-  return ( hw_rpn_map[hw.fqid] ~= nil )
+local function listens_for_ch_map(hw, ch, hw_ch_map)
+  if hw_ch_map == nil then
+    return false
+  end
+  local ch_map = hw_ch_map[hw.fqid]
+  return ( ch_map ~= nil and ch_map[ch] ~= nil )
+end
+
+function hwutils.should_parse_rpn(dev, ch, hw_map, hw_rpn_map)
+  return should_parse_ch_map(dev, ch, hw_map, hw_rpn_map)
+    end
+
+function hwutils.listens_for_rpn(hw, ch, hw_rpn_map)
+  return listens_for_ch_map(hw, ch, hw_rpn_map)
 end
 
 function hwutils.should_parse_nrpn(dev, ch, hw_map, hw_nrpn_map)
-  for hw_fqid, _ in pairs(hw_nrpn_map) do
-    local hw = hw_map[hw_fqid]
-    if hw.ch == ch
-      and hwutils.hw_matched_dev(hw, dev) then
-      return true
-    end
-  end
+  return should_parse_ch_map(dev, ch, hw_map, hw_nrpn_map)
 end
 
-function hwutils.listens_for_nrpn(hw, hw_nrpn_map)
-  return ( hw_nrpn_map[hw.fqid] ~= nil )
+function hwutils.listens_for_nrpn(hw, ch, hw_nrpn_map)
+  return listens_for_ch_map(hw, ch, hw_nrpn_map)
 end
 
 -- function hwutils.should_parse_as_cc14(dev, ch, cc, hw)

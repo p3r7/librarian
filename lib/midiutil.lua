@@ -278,7 +278,7 @@ function midiutil.send_note_off(midi_device, note_num, vel, ch)
     type = "note_off",
     note = note_num,
     vel = vel,
-    ch = chan,
+    ch = ch,
   }
   midiutil.send_msg(midi_device, msg)
 end
@@ -342,13 +342,17 @@ function midiutil.send_cc14(midi_device, ch, cc14, val)
   midiutil.send_cc(midi_device, ch, id[2], val & 127)
 end
 
--- FIXME: sould match ch as well
--- ch can be obtained from param
-function midiutil.matched_cc14_for_cc(cc, cc14_map)
-  for cc14, _ in pairs(cc14_map) do
+-- `cc14_map` is a ch-keyed map (see `paramutils.add_param`)
+-- returns the matched cc14 id (as a { msb, lsb } table) and its map entry
+function midiutil.matched_cc14_for_cc(cc, ch, cc14_map)
+  local ch_map = cc14_map[ch]
+  if not ch_map then
+    return
+  end
+  for cc14, entry in pairs(ch_map) do
     local id = binutils.ensure_14bits_as_table(cc14)
     if tab.contains(id, cc) then
-      return id
+      return id, entry
     end
   end
 end

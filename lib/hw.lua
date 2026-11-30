@@ -8,6 +8,7 @@ Hw.__index = Hw
 local paramutils = include('librarian/lib/paramutils')
 local midiutil   = include('librarian/lib/midiutil')
 local nbutils    = include('librarian/lib/nbutils')
+local hwutils    = include('librarian/lib/hwutils')
 
 
 -- -------------------------------------------------------------------------
@@ -39,6 +40,8 @@ function Hw.new(def, MOD_STATE, id, count, midi_device, ch, nb)
     hw.midi_device = midi_device
   end
 
+  hw.child_hw = {}
+
   hw.id = id
   hw.fqid = hw.shorthand.."_"..id
   if count > 1 then
@@ -62,6 +65,109 @@ function Hw.new(def, MOD_STATE, id, count, midi_device, ch, nb)
 
   return hw
 end
+
+-- ------------------------------------------------------------------------
+-- API - conf params
+
+function Hw.is_valid_ch(ch)
+  return math.type(ch) == 'integer' and ch >= 1 and ch <= 16
+end
+
+-- NB: called with the whole `params` dict of the conf file
+-- params are set in a deterministic order: `midi_device`, then in the order of `PARAMS`, then any unknown ones (sorted)
+-- so a model can rely on its `PARAMS` order when some params depend on others
+-- override for cross-params validation (calling this implem to set the params)
+-- returns a list of `{ k = <param>, v = <value>, err = <msg> }` for the params that couldn't be set
+function Hw:set_hw_params(conf_params)
+  local ordered = { 'midi_device' }
+  for _, k in ipairs(self.PARAMS or {}) do
+    table.insert(ordered, k)
+  end
+
+  local is_ordered = {}
+  for _, k in ipairs(ordered) do
+    is_ordered[k] = true
+  end
+
+  local unknown = {}
+  for k, _ in pairs(conf_params) do
+    if not is_ordered[k] then
+      table.insert(unknown, k)
+    end
+  end
+  table.sort(unknown, function(a, b) return tostring(a) < tostring(b) end)
+  for _, k in ipairs(unknown) do
+    table.insert(ordered, k)
+  end
+
+  local errs = {}
+  for _, k in ipairs(ordered) do
+    local v = conf_params[k]
+    if v ~= nil then
+      local ok, err = self:set_hw_param(k, v)
+      if not ok then
+        table.insert(errs, { k = k, v = v, err = err or "invalid value" })
+      end
+    end
+  end
+  return errs
+end
+
+-- NB: called by `Hw:set_hw_params` for each entry of `params` in the conf file
+-- override to validate / apply side effects (e.g. update child hw)
+-- returns `true` on success, or `false, err` otherwise
+function Hw:set_hw_param(k, v)
+  if k ~= 'midi_device' and not tab.contains(self.PARAMS or {}, k) then
+    return false, "unsupported param"
+  end
+  -- NB: children read `midi_device` from their parent, nothing to propagate
+  self[k] = v
+  return true
+end
+
+
+-- ------------------------------------------------------------------------
+-- API - child hw (sub-hw, e.g. voices / timbres on their own midi channel)
+
+-- NB: children inherit from their parent (see `hwutils.cloned`)
+-- and have their own `fqid`, suffixed with `_<suffix>`
+function Hw:add_child(suffix, ch)
+  local child = hwutils.cloned(self)
+  child.fqid = self.fqid .. '_' .. suffix
+  if ch ~= nil then
+    child.ch = ch
+  end
+  table.insert(self.child_hw, child)
+  return child
+end
+
+local PARAM_MAP_NAMES = {
+  'cc_param_map', 'cc14_param_map', 'rpn_param_map', 'nrpn_param_map'
+}
+
+-- true if `ch` is the primary channel, or one of any child hw,
+-- or if any param is registered on `ch` (e.g. w/ `pp.ch`)
+function Hw:listens_on_ch(ch)
+  if ch == self.ch then
+    return true
+  end
+  for _, child in ipairs(self.child_hw) do
+    if child:listens_on_ch(ch) then
+      return true
+    end
+  end
+  -- NB: param maps are held by the top-level hw, children only inherit them
+  if not self.parent then
+    for _, map_name in ipairs(PARAM_MAP_NAMES) do
+      local m = self[map_name]
+      if m and m[ch] then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 
 -- ------------------------------------------------------------------------
 -- API - norns-assignable params

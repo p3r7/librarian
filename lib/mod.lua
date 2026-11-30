@@ -135,12 +135,8 @@ local function init_devices_from_conf(conf)
       hw = GenericHw.new(HW, MOD_STATE, id, count_for_model, midi_device, hw_conf.ch)
     end
     if hw_conf.params ~= nil then
-      for k, v in pairs(hw_conf.params) do
-        if k == 'midi_device' or tab.contains(HW.PARAMS, k) then
-          hw[k] = v
-        else
-          print(MOD_NAME .. ' - WARN - ' .. "Cannot set param "..k.."="..v.." for "..hw_conf.model .. '#' .. id .. ", unsupported param.")
-        end
+      for _, e in ipairs(hw:set_hw_params(hw_conf.params)) do
+        print(MOD_NAME .. ' - WARN - ' .. "Cannot set param "..e.k.."="..inspect(e.v).." for "..hw_conf.model .. '#' .. id .. ", " .. e.err .. ".")
       end
     end
     table.insert(hw_list, hw)
@@ -489,14 +485,6 @@ local function midi_event(MOD_STATE, dev, data)
     MOD_STATE.dev_rpn_mode[dev.name][d.ch]  = nil
     MOD_STATE.dev_rpn_v_msb[dev.name][d.ch] = nil
     MOD_STATE.dev_rpn_v_lsb[dev.name][d.ch] = nil
-  elseif has_done_cc14 then
-    cc14 = {
-      type = 'cc14',
-      ch = d.ch,
-      cc14 = {}, -- TODO: set it!
-      val = (MOD_STATE.dev_cc14_v_msb[dev.name] << 7) + MOD_STATE.dev_cc14_v_lsb[dev.name],
-    }
-    log_event(IN, dev, 'cc14', cc14)
   end
 
   if MOD_STATE.dev_sysex_dump_on[dev_id] then
@@ -508,8 +496,7 @@ local function midi_event(MOD_STATE, dev, data)
 
   for _, hw in ipairs(MOD_STATE.hw_list) do
     if hwutils.hw_matched_dev(hw, dev)
-    -- FIXME: need to support that device can listen of multiple midi channels
-      and ((not d.ch) or d.ch == hw.ch) then
+      and ((not d.ch) or hw:listens_on_ch(d.ch)) then
 
       if hw.midi_event then
 
@@ -519,42 +506,42 @@ local function midi_event(MOD_STATE, dev, data)
         -- end
 
         local d2 = d
-        if has_done_rpn and hwutils.listens_for_rpn(hw, MOD_STATE.hw_rpn_map) then
+        if has_done_rpn and hwutils.listens_for_rpn(hw, d.ch, MOD_STATE.hw_rpn_map) then
           d2 = rpn
-        elseif has_done_nrpn and hwutils.listens_for_nrpn(hw, MOD_STATE.hw_nrpn_map) then
+        elseif has_done_nrpn and hwutils.listens_for_nrpn(hw, d.ch, MOD_STATE.hw_nrpn_map) then
           d2 = nrpn
         elseif d.cc then
-          local cc14_id = hw.cc14_param_map and midiutil.matched_cc14_for_cc(cc, hw.cc14_param_map)
+          -- NB: cc14 params are looked up by channel, as the same cc14 can be a regular param on another channel
+          local cc14_id = hw.cc14_param_map
+            and midiutil.matched_cc14_for_cc(d.cc, d.ch, hw.cc14_param_map)
           if cc14_id then
+            -- NB: MSB values are buffered per hw / device / channel / MSB cc
+            -- so that several cc14 can be received interleaved
+            local msb_cc = cc14_id[1]
+            local msb_by_hw = MOD_STATE.dev_cc14_v_msb
+            msb_by_hw[hw.fqid] = msb_by_hw[hw.fqid] or {}
+            msb_by_hw[hw.fqid][dev.name] = msb_by_hw[hw.fqid][dev.name] or {}
+            msb_by_hw[hw.fqid][dev.name][d.ch] = msb_by_hw[hw.fqid][dev.name][d.ch] or {}
+            local msb_vals = msb_by_hw[hw.fqid][dev.name][d.ch]
 
-            -- REVIEW: is testing the channel here even a good thing?!
-            -- case of hw that listen as regular cc on one channel and as cc14 on another one
-            -- this test might not work as for multitrimbral synths we'd generally inject the ch dynamically, or even set it in the action callback
-            -- this works for sending, but note for receiving
-            -- -> we'd need an explicit ch/(cc|cc14|rpn|nrpn) -> fqid_p map, so we can target the "correct" param
-            -- yet, there is the edge-case of multitimbral hw that have several fqid_p w/ same ch/cc, but only a "selected one" (e.g. Korg MS2000)
-            -- could dwork if the map ONLY registers pp that have a custom ch configured
-
-            -- local p = hw.cc14_param_map[binutils.ensure_14bits_as_val(cc14_id)]
-            -- local pp = hw.param_props_map[p]
-            -- if not pp.ch or pp.ch = d.ch then
-            -- end
-
-            if d.cc == cc14_id[1] then
+            if d.cc == msb_cc then
               -- MSB
-              MOD_STATE.dev_cc14_v_msb[hw.fqid] = MOD_STATE.dev_cc14_v_msb[hw.fqid] or {}
-              MOD_STATE.dev_cc14_v_msb[hw.fqid][dev.name] = MOD_STATE.dev_cc14_v_msb[hw.fqid][dev.name] or {}
-              MOD_STATE.dev_cc14_v_msb[hw.fqid][dev.name][d.ch] = d.val
+              msb_vals[msb_cc] = d.val
               goto NEXT_HW_MIDI_RCV
             else
               -- LSB
+              local msb_val = msb_vals[msb_cc]
+              if msb_val == nil then
+                -- NB: not supposed to happen, unless events got dropped/scrambled
+                goto NEXT_HW_MIDI_RCV
+              end
               d2 = {
                 type = 'cc14',
                 ch = d.ch,
                 cc14 = cc14_id,
-                val = (MOD_STATE.dev_cc14_v_msb[hw.fqid][dev.name][d.ch] << 7) + d.val,
+                val = (msb_val << 7) + d.val,
               }
-              MOD_STATE.dev_cc14_v_msb[hw.fqid][dev.name][d.ch] = nil
+              msb_vals[msb_cc] = nil
             end
           end
         end
@@ -563,7 +550,8 @@ local function midi_event(MOD_STATE, dev, data)
           hw:midi_event(dev, d2)
         end
 
-        if d.type == 'program_change' then
+        -- NB: we assume that only the primary channel handles pgm changes
+        if d.type == 'program_change' and d.ch == hw.ch then
           hw.needs_pgm_dump = true
           hw.needs_pgm_dump_t = MOD_STATE.clock_pgm_dump_t
         end
