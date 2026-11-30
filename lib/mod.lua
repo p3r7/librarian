@@ -310,7 +310,51 @@ local function log_event(dir, dev, event_type, d, part)
   log_event_compact(dir, dev, event_type, d, part)
 end
 
+-- NB: matron can deliver several midi messages in one chunk (e.g. 2 CCs
+-- back to back in a 6-byte event; `midi.to_msg` only parses the 1st one),
+-- so plain (non-sysex) chunks get split into their individual messages.
+local function split_midi_msgs(data)
+  local msgs = {}
+  local cur = nil
+  local nb_data = nil
+  for _, b in ipairs(data) do
+    if b >= 0x80 and b < 0xf0 then
+      if cur ~= nil and nb_data ~= nil and #cur == 1 + nb_data then
+        table.insert(msgs, cur)
+      end
+      cur = { b }
+      -- 1 data byte for program change & channel pressure, 2 otherwise
+      nb_data = (b >= 0xc0 and b < 0xe0) and 1 or 2
+    elseif cur ~= nil then
+      table.insert(cur, b)
+      if nb_data ~= nil and #cur == 1 + nb_data then
+        table.insert(msgs, cur)
+        cur = nil
+      end
+    end
+    -- NB: system bytes (f0...ff) outside of a sysex chunk: not expected here
+  end
+  if cur ~= nil and nb_data ~= nil and #cur == 1 + nb_data then
+    table.insert(msgs, cur)
+  end
+  return msgs
+end
+
 local function midi_event(MOD_STATE, dev, data)
+  local dev_id = get_dev_id(dev)
+
+  -- split multi-message chunks (sysex ones are reassembled as a whole below)
+  if #data > 3 and data[1] ~= 0xf0
+    and not MOD_STATE.dev_sysex_dump_on[dev_id] then
+    local msgs = split_midi_msgs(data)
+    if #msgs > 1 then
+      for _, m in ipairs(msgs) do
+        midi_event(MOD_STATE, dev, m)
+      end
+      return
+    end
+  end
+
   local d = midi.to_msg(data)
 
   if #data == 1 and data[1] == 0xfe then
@@ -320,8 +364,6 @@ local function midi_event(MOD_STATE, dev, data)
     log_event(IN, dev, 'active_sense')
     return
   end
-
-  local dev_id = get_dev_id(dev)
 
   -- --------------------------------
   -- sysex / (n)rpn reassembly
