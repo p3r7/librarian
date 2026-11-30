@@ -22,6 +22,8 @@ local controlspec = require "controlspec"
 local formatters = require "formatters"
 local voice = require 'lib/voice'
 
+local inspect = include("librarian/lib/inspect")
+local binutils = include('librarian/lib/binutils')
 local hwutils = include('librarian/lib/hwutils')
 local midiutil = include('librarian/lib/midiutil')
 local paramutils = include('librarian/lib/paramutils')
@@ -29,6 +31,7 @@ local nbutils = include('librarian/lib/nbutils')
 
 local nd2 = include('librarian/lib/models/impl/nord_drum_2/nord_drum_2')
 local nd2_fmt = include('librarian/lib/models/impl/nord_drum_2/fmt')
+local nd2_sysex = include('librarian/lib/models/impl/nord_drum_2/sysex')
 
 include('librarian/lib/core')
 
@@ -77,7 +80,41 @@ function NordDrum2.new(MOD_STATE, id, count, midi_device, ch, nb)
   hw.supports_all_notes_off = false
   hw.supports_notes_off = false
 
+  -- NB: voice currently active for edit on the device (1-based), unknown until the first focus CC is received
+  hw.active_voice = 1
+  hw.rcv_cc14_msb = {}
+
+  -- NB: `child_hw[v]` is the sub-hw for voice `v`
+  for v=1,nd2.NB_VOICES do
+    hw:add_child('v'..v, hw.voice_channels[v])
+  end
+
   return hw
+end
+
+
+-- ------------------------------------------------------------------------
+-- API - conf params
+
+function NordDrum2:set_hw_param(k, v)
+  if k == 'voice_channels' then
+    if type(v) ~= 'table' or #v ~= nd2.NB_VOICES then
+      return false, "expected a list of " .. nd2.NB_VOICES .. " midi channels"
+    end
+    for i=1,nd2.NB_VOICES do
+      if not GenericHw.is_valid_ch(v[i]) then
+        return false, "invalid midi channel at index " .. i .. " (expected an int in 1-16)"
+      end
+    end
+
+    self.voice_channels = {table.unpack(v)}
+    for i=1,nd2.NB_VOICES do
+      self.child_hw[i].ch = self.voice_channels[i]
+    end
+    return true
+  end
+
+  return GenericHw.set_hw_param(self, k, v)
 end
 
 
@@ -104,15 +141,15 @@ function NordDrum2:register_params()
   params:add_option(self.fqid .. '_pgm', "Program", nd2.make_pgm_list())
   params:set_action(self.fqid .. '_pgm',
                     function(pgm_id)
-                      local bank = math.floor(pgm_id/50) + 1
-                      local pgm = mod1(pgm_id, 50)
+                      if self.inhibit_midi then
+                        return
+                      end
+                      local bank, pgm = nd2.pgm_id_to_bank_pgm(pgm_id)
                       self:pgm_change(bank, pgm)
   end)
 
   for v=1,nd2.NB_VOICES do
-    local hw = hwutils.cloned(self)
-    hw.fqid = self.fqid..'_v'..v
-    hw.ch = self.voice_channels[v]
+    local hw = self.child_hw[v]
 
     params:add_separator(hw.fqid, "Voice "..v)
 
@@ -143,12 +180,11 @@ end
 
 -- NB: wrapper around `paramutils.set` for multi-voice support
 function NordDrum2:set_voice_param(v, p, val)
-  -- NB: we make a fake version of `self` w/ only the needed props and `ch` set to current voice's
-  local o = {
-    ch = self.voice_channels[v],
-    midi_device = self.midi_device,
-  }
+  if self.inhibit_midi then
+    return
+  end
 
+  -- NB: the child hw for voice `v` has `ch` set to the voice's channel
   local pp = nd2.VOICE_PARAM_PROPS[p]
 
   if not pp then
@@ -156,12 +192,12 @@ function NordDrum2:set_voice_param(v, p, val)
     return
   end
 
-  paramutils.set(o, p, pp, val)
+  paramutils.set(self.child_hw[v], p, pp, val)
 
   -- focus to edited channel/voice
-  -- doesn't seem to work...
   local voice_cc = nd2.GLOBAL_PARAM_PROPS['voice'].cc
-  midiutil.send_cc(self.midi_device, ch, voice_cc, v-1)
+  midiutil.send_cc(self.midi_device, self.ch, voice_cc, nd2.VOICE_FOCUS_CC_VALS[v])
+  self.active_voice = v
 end
 
 function NordDrum2:set_param_all_voices(p, val)
@@ -179,6 +215,236 @@ function NordDrum2:pgm_change(bank, program)
   local cc14 = nd2.GLOBAL_PARAM_PROPS['bank'].cc14
   midiutil.send_cc14(self.midi_device, self.ch, cc14, bank-1)
   midiutil.send_pgm_change(self.midi_device, self.ch, program-1)
+
+  -- NB: the nd2 doesn't echo it back, so the mod needs to be told to dump the new pgm
+  self.needs_pgm_dump = true
+  self.needs_pgm_dump_t = self.MOD_STATE.clock_pgm_dump_t
+end
+
+
+-- ------------------------------------------------------------------------
+-- impl - midi rcv
+
+local BANK_CC14 = nd2.GLOBAL_PARAM_PROPS['bank'].cc14
+local VOICE_FOCUS_CC = nd2.GLOBAL_PARAM_PROPS['voice'].cc
+
+-- NB: lookups of the voice params by their midi id, used for the edits made from the device itself
+-- (those are sent on the global channel, whatever the voice being edited)
+local VOICE_CC_TO_PARAM = {}
+local VOICE_CC14_MSB_TO_PARAM = {}
+local VOICE_CC14_LSB_TO_MSB = {}
+for p, pp in pairs(nd2.VOICE_PARAM_PROPS) do
+  if pp.cc then
+    VOICE_CC_TO_PARAM[pp.cc] = p
+  elseif pp.cc14 then
+    local id = binutils.ensure_14bits_as_table(pp.cc14)
+    VOICE_CC14_MSB_TO_PARAM[id[1]] = p
+    VOICE_CC14_LSB_TO_MSB[id[2]] = id[1]
+  end
+end
+
+function NordDrum2:midi_event(dev, d)
+  if d.type == 'sysex' then
+    self:handle_sysex(d.raw)
+  elseif d.type == 'cc' or d.type == 'cc14' then
+    if self.debug then
+      print("<- " .. d.type:upper() .. " - " .. self.fqid .. " - ch #" .. d.ch .. " - " .. inspect(d))
+    end
+
+    if d.ch == self.ch then
+      -- NB: edits made from the device are sent on the global channel,
+      -- and apply to the voice currently active for edit
+      if not self:handle_global_ch_voice_param(d) then
+        self:handle_global_cc(d)
+      end
+    else
+      -- NB: voice params are registered by channel, so we find the voice (and param) from the channel
+      local entry = self:param_entry_for_midi(d)
+      if entry then
+        self:set_param_from_midi(entry, d.val)
+      end
+    end
+  elseif d.type == 'program_change' then
+    if d.ch == self.ch then
+      self:update_state_from_pgm_change(d.val)
+    end
+  end
+end
+
+-- we ask for the dump of the saved version of the program on each pgm change (see `dump_pgm`)
+-- NB: it can differ from what's in memory (unsaved edits), but it's close enough and doesn't need anything from the user
+-- the dump of the program in memory can only be trigged on the device (key combo), it's handled too
+function NordDrum2:handle_sysex(raw)
+  if nd2_sysex.is_pgm_dump(raw) then
+    self:pgm_dump_received()
+    self:update_state_from_saved_pgm_dump(raw)
+  elseif nd2_sysex.is_empty_pgm_dump(raw) then
+    self:pgm_dump_received()
+    if self.debug then
+      print("   empty pgm slot")
+    end
+  elseif nd2_sysex.is_mem_pgm_dump(raw) then
+    self:update_state_from_pgm_dump(raw)
+  end
+end
+
+-- NB: lets the mod know it can do another dump
+function NordDrum2:pgm_dump_received()
+  self.last_dump_rcv_t = self.MOD_STATE.clock_pgm_change_t
+  self.pgm_dump_on = nil
+end
+
+-- NB: called by the mod when the pgm has changed (and the user stopped changing it)
+function NordDrum2:dump_pgm()
+  local bank, pgm = nd2.pgm_id_to_bank_pgm(params:get(self.fqid .. '_pgm'))
+  if self.debug then
+    print("-> PGM DUMP - bank " .. bank .. " / pgm " .. pgm)
+  end
+  nd2_sysex.pgm_dump(self.midi_device, nd2_sysex.DEFAULT_UUID, bank, pgm)
+end
+
+function NordDrum2:update_state_from_saved_pgm_dump(raw)
+  local bank, pgm = nd2_sysex.pgm_dump_id(raw)
+  -- NB: we might have changed pgm since we asked, or this could be a dump we didn't ask for (e.g. a whole bank)
+  if nd2.bank_pgm_to_pgm_id(bank, pgm) ~= params:get(self.fqid .. '_pgm') then
+    if self.debug then
+      print("   ignoring the dump of bank " .. bank .. " / pgm " .. pgm .. ", not the current pgm")
+    end
+    return
+  end
+
+  self:update_state_from_pgm_dump(raw, true)
+end
+
+-- NB: `from_saved` if it's the dump of a saved program, as some params are not stored the same way as in memory
+function NordDrum2:update_state_from_pgm_dump(raw, from_saved)
+  local voices, err = nd2_sysex.parse_pgm_dump(raw)
+  if not voices then
+    print("   warn - ignoring pgm dump: " .. err)
+    return
+  end
+
+  if self.debug then
+    print("   updating the voice params from a pgm dump")
+  end
+  self.inhibit_midi = true
+  for v, stored in ipairs(voices) do
+    local hw = self.child_hw[v]
+    if from_saved then
+      stored = nd2.saved_to_memory(stored)
+    end
+    for p, raw_val in pairs(stored) do
+      params:set(hw.fqid .. '_' .. p, nd2.norns_value_from_stored(p, raw_val))
+    end
+  end
+  self.inhibit_midi = false
+end
+
+function NordDrum2:param_entry_for_midi(d)
+  local param_map, id
+  if d.type == 'cc' then
+    param_map, id = self.cc_param_map, d.cc
+  else
+    param_map, id = self.cc14_param_map, binutils.ensure_14bits_as_val(d.cc14)
+  end
+  local ch_map = param_map and param_map[d.ch]
+  return ch_map and ch_map[id]
+end
+
+function NordDrum2:set_param_from_midi(entry, midi_v)
+  local v = midi_v
+  if entry.pp.infn then
+    v = entry.pp.infn(v)
+  end
+
+  if self.debug then
+    print("   " .. entry.p_id .. "=" .. v)
+  end
+  self.inhibit_midi = true
+  params:set(entry.p_id, v)
+  self.inhibit_midi = false
+end
+
+-- returns `true` if `d` was a voice param, routed to the voice active for edit
+function NordDrum2:handle_global_ch_voice_param(d)
+  local p, val
+
+  if d.type == 'cc14' then
+    local msb = binutils.ensure_14bits_as_table(d.cc14)[1]
+    p, val = VOICE_CC14_MSB_TO_PARAM[msb], d.val
+  elseif VOICE_CC_TO_PARAM[d.cc] then
+    p, val = VOICE_CC_TO_PARAM[d.cc], d.val
+  elseif VOICE_CC14_MSB_TO_PARAM[d.cc] then
+    -- NB: the cc14 is only applied once the LSB is received
+    self.rcv_cc14_msb[d.cc] = d.val
+    return true
+  elseif VOICE_CC14_LSB_TO_MSB[d.cc] then
+    local msb = VOICE_CC14_LSB_TO_MSB[d.cc]
+    local msb_val = self.rcv_cc14_msb[msb]
+    self.rcv_cc14_msb[msb] = nil
+    if msb_val ~= nil then
+      p, val = VOICE_CC14_MSB_TO_PARAM[msb], (msb_val << 7) + d.val
+    else
+      return true
+    end
+  end
+
+  if not p then
+    return false
+  end
+
+  local hw = self.child_hw[self.active_voice]
+  self:set_param_from_midi({
+      p = p,
+      p_id = hw.fqid .. '_' .. p,
+      pp = nd2.VOICE_PARAM_PROPS[p],
+      hw = hw,
+                           }, val)
+  return true
+end
+
+-- NB: the bank is not a norns param (it's merged into pgm), and only applies at the next pgm change
+-- hence we only keep track of the last received bank select
+function NordDrum2:handle_global_cc(d)
+  if d.type ~= 'cc' then
+    return
+  end
+
+  if d.cc == BANK_CC14[1] then
+    self.rcv_bank_msb = d.val
+  elseif d.cc == BANK_CC14[2] then
+    self.rcv_bank = ((self.rcv_bank_msb or 0) << 7) + d.val + 1
+  elseif d.cc == VOICE_FOCUS_CC then
+    local v = nd2.VOICE_FOCUS_CC_VAL_TO_VOICE[d.val]
+    if not v then
+      print("   warn - ignoring unknown voice focus value: " .. d.val)
+      return
+    end
+    self.active_voice = v
+    if self.debug then
+      print("   active voice: " .. v)
+    end
+  elseif self.debug then
+    print("   unknown global CC")
+  end
+end
+
+function NordDrum2:update_state_from_pgm_change(pgm_0)
+  local pgm_p_id = self.fqid .. '_pgm'
+  local pgm = pgm_0 + 1
+  -- NB: w/o bank select, the bank stays the current one
+  local bank = self.rcv_bank or nd2.pgm_id_to_bank_pgm(params:get(pgm_p_id))
+  self.rcv_bank_msb = nil
+  self.rcv_bank = nil
+
+  if bank < 1 or bank > nd2.NB_BANKS or pgm < 1 or pgm > nd2.NB_PGM_PER_BANK then
+    print("   warn - ignoring out of range pgm change: bank "..bank.." / pgm "..pgm)
+    return
+  end
+
+  self.inhibit_midi = true
+  params:set(pgm_p_id, nd2.bank_pgm_to_pgm_id(bank, pgm))
+  self.inhibit_midi = false
 end
 
 
@@ -193,8 +459,7 @@ function NordDrum2:register_nb_players()
   -- individual voice channels w/ pitch support
   -- good for synth leads
   for v=1,nd2.NB_VOICES do
-    local hw = hwutils.cloned(self)
-    hw.ch = self.voice_channels[v]
+    local hw = self.child_hw[v]
     print("registering player "..v.." w/ ch="..hw.ch)
     nbutils.register_player(hw, "v"..v)
   end

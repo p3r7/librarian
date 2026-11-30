@@ -76,6 +76,7 @@ end
 -- NB: using a key combo on the device, we can trig a PGM DUMP of the program as it exists in memory
 -- i.e. with all the (unsaved) modifications
 -- sadly there doesn't seem to be a request to trig this PGM DUMP
+-- for the saved version, see fn `pgm_dump` below
 
 nd2_sysex.SYSEX_MEM_PGM_DUMP_RESP_HEADER = {
   SYSEX_CLAVIA, 0x7f, 0x19, 0x08, 0x03, 0x06, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -90,7 +91,7 @@ nd2_sysex.SYSEX_MEM_PGM_DUMP_RESP_HEADER = {
 --     [MTCH_UUID] = uuid,
 --     [MTCH_BANK] = 0x40 + bank - 1,
 --     [MTCH_PGM] = pgm - 1,
---     [MTCH_CHECKSUM] = PGM_DUMP_CHECKSUM[bank][pgm],
+--     [MTCH_CHECKSUM] = pgm_rq_checksum(bank, pgm),
 --   }
 --   payload = midiutil.sysex_valorized(payload, vars)
 --   midi.send(midi_dev, payload)
@@ -111,6 +112,50 @@ function nd2_sysex.is_mem_pgm_dump(payload)
 end
 
 
+nd2_sysex.pgm_layout = {
+  nb_voices = 6,
+  voice_stride_bytes = 32,
+  voice_data_bytes = 30,
+  bits_per_byte = 7,
+
+  fields = {
+    noise_filter_type =        { offset = 0, len = 3, n = 7 },
+    noise_filter_freq =        { offset = 3, len = 6, n = 51 },
+    noise_filter_q =           { offset = 9, len = 5, n = 21 },
+    noise_amp_eg_a =           { offset = 20, len = 6, n = 51 },
+    noise_amp_eg_a_mode =      { offset = 28, len = 4, n = 13 },
+    noise_amp_eg_d_type =      { offset = 32, len = 2, n = 3 },
+    noise_amp_eg_d =           { offset = 34, len = 6, n = 51 },
+    noise_amp_eg_d_lo =        { offset = 40, len = 6, n = 52 },
+    fx_dist =                  { offset = 46, len = 6, n = 51 },
+    fx_dist_type =             { offset = 55, len = 2, n = 3 },
+    fx_eq_gain =               { offset = 57, len = 6, n = 49 },
+    fx_eq_freq =               { offset = 63, len = 6, n = 51 },
+    fx_echo_bpm =              { offset = 69, len = 10, n = 1024 },
+    fx_echo_fdbk =             { offset = 79, len = 5, n = 30 },
+    fx_echo =                  { offset = 84, len = 5, n = 21 },
+    level =                    { offset = 89, len = 6, n = 51 },
+    tone_wave =                { offset = 100, len = 6, n = 40 },
+    tone_spectra =             { offset = 106, len = 7, n = 100 },
+    tone_timbre_eg =           { offset = 113, len = 6, n = 51 },
+    tone_timbre =              { offset = 119, len = 6, n = 51 },
+    tone_timbre_eg_d =         { offset = 125, len = 6, n = 51 },
+    tone_punch =               { offset = 134, len = 3, n = 6 },
+    tone_amp_eg_d_type =       { offset = 138, len = 1, n = 2 },
+    tone_amp_eg_d =            { offset = 139, len = 6, n = 51 },
+    tone_amp_eg_d_low =        { offset = 145, len = 6, n = 52 },
+    tone_pitch =               { offset = 151, len = 8, n = 256 },
+    tone_bend =                { offset = 159, len = 7, n = 101 },
+    tone_bend_time =           { offset = 166, len = 6, n = 51 },
+    click_level =              { offset = 172, len = 6, n = 51 },
+    click_type =               { offset = 178, len = 6, n = 36 },
+    mixer_balance =            { offset = 184, len = 6, n = 41 },
+    noise_filter_eg =          { offset = 191, len = 7, n = 101 },
+    pan =                      { offset = 198, len = 6, n = 41 },
+  },
+}
+
+
 -- ------------------------------------------------------------------------
 -- sysex - pgm dump
 
@@ -118,61 +163,43 @@ nd2_sysex.SYSEX_PGM_DUMP_RESP_HEADER = {
   SYSEX_CLAVIA, 0x7f, 0x19, 0x08, 0x03, 0x08, MTCH_BANK, MTCH_PGM, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 }
 
-local PGM_DUMP_CHECKSUM = {
-  [1] = {
-    0x0e, 0x06, 0x1e, 0x16, 0x2e, 0x26, 0x3e, 0x36, 0x4e, 0x46, 0x5e, 0x56, 0x6e, 0x66, 0x7e, 0x76, 0x07, 0x0f,
-    0x17, 0x1f, 0x27, 0x2f, 0x37, 0x3f, 0x47, 0x4f, 0x57, 0x5f, 0x67, 0x6f, 0x77, 0x7f, 0x1c, 0x14, 0x0c, 0x04,
-    0x3c, 0x34, 0x2c, 0x24, 0x5c, 0x54, 0x4c, 0x44, 0x7c, 0x74, 0x6c, 0x64, 0x15, 0x1d,
-  },
-  [2] = {
-    0x17, 0x1f, 0x07, 0x0f, 0x37, 0x3f, 0x27, 0x2f, 0x57, 0x5f, 0x47, 0x4f, 0x77, 0x7f, 0x67, 0x6f, 0x1e, 0x16,
-    0x0e, 0x06, 0x3e, 0x36, 0x2e, 0x26, 0x5e, 0x56, 0x4e, 0x46, 0x7e, 0x76, 0x6e, 0x66, 0x05, 0x0d, 0x15, 0x1d,
-    0x25, 0x2d, 0x35, 0x3d, 0x45, 0x4d, 0x55, 0x5d, 0x65, 0x6d, 0x75, 0x7d, 0x0c, 0x04
-  },
-  [3] = {
-    0x3d, 0x35, 0x2d, 0x25, 0x1d, 0x15, 0x0d, 0x05, 0x7d, 0x75, 0x6d, 0x65, 0x5d, 0x55, 0x4d, 0x45, 0x34, 0x3c,
-    0x24, 0x2c, 0x14, 0x1c, 0x04, 0x0c, 0x74, 0x7c, 0x64, 0x6c, 0x54, 0x5c, 0x44, 0x4c, 0x2f, 0x27, 0x3f, 0x37,
-    0x0f, 0x07, 0x1f, 0x17, 0x6f, 0x67, 0x7f, 0x77, 0x4f, 0x47, 0x5f, 0x57, 0x26, 0x2e
-  },
-  [4] = {
-    0x24, 0x2c, 0x34, 0x3c, 0x04, 0x0c, 0x14, 0x1c, 0x64, 0x6c, 0x74, 0x7c, 0x44, 0x4c, 0x54, 0x5c, 0x2d, 0x25,
-    0x3d, 0x35, 0x0d, 0x05, 0x1d, 0x15, 0x6d, 0x65, 0x7d, 0x75, 0x4d, 0x45, 0x5d, 0x55, 0x36, 0x3e, 0x26, 0x2e,
-    0x16, 0x1e, 0x06, 0x0e, 0x76, 0x7e, 0x66, 0x6e, 0x56, 0x5e, 0x46, 0x4e, 0x3f, 0x37
-  },
-  [5] = {
-    0x68, 0x60, 0x78, 0x70, 0x48, 0x40, 0x58, 0x50, 0x28, 0x20, 0x38, 0x30, 0x08, 0x00, 0x18, 0x10, 0x61, 0x69,
-    0x71, 0x79, 0x41, 0x49, 0x51, 0x59, 0x21, 0x29, 0x31, 0x39, 0x01, 0x09, 0x11, 0x19, 0x7a, 0x72, 0x6a, 0x62,
-    0x5a, 0x52, 0x4a, 0x42, 0x3a, 0x32, 0x2a, 0x22, 0x1a, 0x12, 0x0a, 0x02, 0x73, 0x7b
-  },
-  [6] = {
-    0x71, 0x79, 0x61, 0x69, 0x51, 0x59, 0x41, 0x49, 0x31, 0x39, 0x21, 0x29, 0x11, 0x19, 0x01, 0x09, 0x78, 0x70,
-    0x68, 0x60, 0x58, 0x50, 0x48, 0x40, 0x38, 0x30, 0x28, 0x20, 0x18, 0x10, 0x08, 0x00, 0x63, 0x6b, 0x73, 0x7b,
-    0x43, 0x4b, 0x53, 0x5b, 0x23, 0x2b, 0x33, 0x3b, 0x03, 0x0b, 0x13, 0x1b, 0x6a, 0x62
-  },
-  [7] = {
-    0x5b, 0x53, 0x4b, 0x43, 0x7b, 0x73, 0x6b, 0x63, 0x1b, 0x13, 0x0b, 0x03, 0x3b, 0x33, 0x2b, 0x23, 0x52, 0x5a,
-    0x42, 0x4a, 0x72, 0x7a, 0x62, 0x6a, 0x12, 0x1a, 0x02, 0x0a, 0x32, 0x3a, 0x22, 0x2a, 0x49, 0x41, 0x59, 0x51,
-    0x69, 0x61, 0x79, 0x71, 0x09, 0x01, 0x19, 0x11, 0x29, 0x21, 0x39, 0x31, 0x40, 0x48
-  },
-  [8] = {
-    0x42, 0x4a, 0x52, 0x5a, 0x62, 0x6a, 0x72, 0x7a, 0x02, 0x0a, 0x12, 0x1a, 0x22, 0x2a, 0x32, 0x3a, 0x4b, 0x43,
-    0x5b, 0x53, 0x6b, 0x63, 0x7b, 0x73, 0x0b, 0x03, 0x1b, 0x13, 0x2b, 0x23, 0x3b, 0x33, 0x50, 0x58, 0x40, 0x48,
-    0x70, 0x78, 0x60, 0x68, 0x10, 0x18, 0x00, 0x08, 0x30, 0x38, 0x20, 0x28, 0x59, 0x51
-  },
-}
+-- NB: this is the checksum of the request, which only depends on the bank and pgm (it has nothing to do w/ what's in
+-- the program, and we don't check the one of the dumps). it's an xor of one mask per bit of `bank - 1` and `pgm - 1`
+-- (found from the requests of the 8 banks, which all match)
+local PGM_RQ_CHECKSUM_BASE = 0x0e
+local PGM_RQ_CHECKSUM_BANK_BITS = {0x19, 0x33, 0x66}
+local PGM_RQ_CHECKSUM_PGM_BITS = {0x08, 0x10, 0x20, 0x40, 0x09, 0x12}
+
+local function pgm_rq_checksum(bank, pgm)
+  local checksum = PGM_RQ_CHECKSUM_BASE
+  for i, mask in ipairs(PGM_RQ_CHECKSUM_BANK_BITS) do
+    if ((bank - 1) >> (i - 1)) & 1 == 1 then
+      checksum = checksum ~ mask
+    end
+  end
+  for i, mask in ipairs(PGM_RQ_CHECKSUM_PGM_BITS) do
+    if ((pgm - 1) >> (i - 1)) & 1 == 1 then
+      checksum = checksum ~ mask
+    end
+  end
+  return checksum
+end
 
 nd2_sysex.SYSEX_PGM_RQ = {SYSEX_CLAVIA, 0x7f, 0x7f, MTCH_UUID, 0x03, 0x07,
                           MTCH_BANK, MTCH_PGM, MTCH_CHECKSUM}
 
-function nd2_sysex.pgm_dump(midi_dev, uuid, bank, pgm)
+-- asks for the dump of the saved version of a program (`bank` and `pgm` are 1-based)
+-- the response is either a pgm dump (see `is_pgm_dump`), or `is_empty_pgm_dump` if there's no program there
+function nd2_sysex.pgm_dump(midi_device, uuid, bank, pgm)
   local payload = midiutil.sysex_with_header(nd2_sysex.SYSEX_PGM_RQ)
   local vars = {
-    [MTCH_UUID] = uuid,
+    [MTCH_UUID] = uuid or nd2_sysex.DEFAULT_UUID,
     [MTCH_BANK] = 0x40 + bank - 1,
     [MTCH_PGM] = pgm - 1,
+    [MTCH_CHECKSUM] = pgm_rq_checksum(bank, pgm),
   }
   payload = midiutil.sysex_valorized(payload, vars)
-  midi.send(midi_dev, payload)
+  midiutil.send_sysex(midi_device, payload)
 end
 
 
@@ -190,10 +217,104 @@ function nd2_sysex.is_pgm_dump(payload)
   return false
 end
 
+-- NB: no pgm in that bank / slot
+nd2_sysex.SYSEX_EMPTY_PGM_DUMP_RESP = {
+  SYSEX_CLAVIA, 0x7f, 0x19, 0x08, 0x03, 0x09, MTCH_BANK, MTCH_PGM, 0x01, MTCH_CHECKSUM,
+}
+
+-- NB: returns the (1-based) bank and pgm of the dump
+local function dump_id(payload, matcher)
+  payload = midiutil.sysex_sans_header(payload)
+  local ok, matches = midiutil.sysex_match(tab_sliced(payload, 1, #matcher), matcher)
+  if ok and #payload >= #matcher then
+    return matches[MTCH_BANK] + 1, matches[MTCH_PGM] + 1
+  end
+end
+
+function nd2_sysex.pgm_dump_id(payload)
+  return dump_id(payload, nd2_sysex.SYSEX_PGM_DUMP_RESP_HEADER)
+end
+
+function nd2_sysex.is_empty_pgm_dump(payload)
+  return dump_id(payload, nd2_sysex.SYSEX_EMPTY_PGM_DUMP_RESP) ~= nil
+end
+
+function nd2_sysex.empty_pgm_dump_id(payload)
+  return dump_id(payload, nd2_sysex.SYSEX_EMPTY_PGM_DUMP_RESP)
+end
+
 function nd2_sysex.get_pgm_dump_data(payload)
   local payload = midiutil.sysex_sans_header(payload)
   -- -4 is for the payload at the end
   return tab_sliced(payload, #nd2_sysex.SYSEX_PGM_DUMP_RESP_HEADER+1, -4)
+end
+
+-- mapping for params that have a different stored value between saved PGM
+-- and in-memory PGM
+nd2_sysex.saved_to_mem = {
+  first_wave_with_decay_timbre = 23,
+
+  -- noise_amp_eg_d, tone_amp_eg_d
+  -- interpolated: 45
+  decay = {
+    5, 7, 9, 11, 12, 13, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    28, 29, 30, 30, 31, 32, 32, 33, 34, 35,
+    36, 36, 37, 38, 39, 39, 40, 41, 42, 43,
+    43, 44, 44, 44, 45, 46, 47, 47, 48, 49,
+    50,
+  },
+
+  -- noise_amp_eg_d_lo, tone_amp_eg_d_low
+  -- interpolated: 15, 16, 18, 19, 20, 24, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 50
+  lo = {
+    0, 6, 8, 10, 12, 13, 14, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    28, 29, 30, 31, 31, 32, 32, 33, 34, 35,
+    36, 36, 37, 38, 39, 39, 40, 41, 42, 43,
+    43, 44, 44, 44, 45, 46, 47, 47, 48, 49,
+    50,
+  },
+
+  -- tone_bend_time
+  -- interpolated: 28, 30, 34, 35, 36, 37, 41, 42, 43, 47, 48
+  bend = {
+    0, 2, 4, 6, 9, 11, 14, 17, 22, 25,
+    28, 29, 31, 33, 34, 36, 37, 38, 39, 40,
+    41, 42, 43, 43, 44, 44, 45, 45, 46, 46,
+    47, 47, 47, 47, 47, 47, 48, 48, 48, 49,
+    49, 49, 49, 49, 49, 49, 49, 49, 50, 50,
+    50,
+  },
+
+}
+
+-- returns the raw value of each param of each voice (`voices[v][param]`), see `pgm_layout`
+-- NB: idk wtf is bit #190 of each voice (byte 27, bit 5). it is set in ~3% of the factory programs
+function nd2_sysex.parse_pgm_dump(payload)
+  local data = nd2_sysex.get_pgm_dump_data(payload)
+
+  local stride = nd2_sysex.pgm_layout.voice_stride_bytes
+  local bits = nd2_sysex.pgm_layout.bits_per_byte
+  if #data < stride * (nd2_sysex.pgm_layout.nb_voices - 1) + nd2_sysex.pgm_layout.voice_data_bytes then
+    return nil, "pgm dump too short (" .. #data .. " bytes of data)"
+  end
+
+  local voices = {}
+  for v=1,nd2_sysex.pgm_layout.nb_voices do
+    local first_byte = (v - 1) * stride
+    local stored = {}
+    for p, f in pairs(nd2_sysex.pgm_layout.fields) do
+      local val = 0
+      for pos=f.offset,f.offset+f.len-1 do
+        local byte = data[first_byte + (pos // bits) + 1]
+        val = (val << 1) | ((byte >> (bits - 1 - pos % bits)) & 1)
+      end
+      stored[p] = val
+    end
+    voices[v] = stored
+  end
+  return voices
 end
 
 

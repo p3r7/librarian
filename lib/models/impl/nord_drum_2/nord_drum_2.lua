@@ -7,6 +7,10 @@ local nd2 = {}
 
 local midiutil = include('librarian/lib/midiutil')
 local nd2_fmt = include('librarian/lib/models/impl/nord_drum_2/fmt')
+local nd2_sysex = include('librarian/lib/models/impl/nord_drum_2/sysex')
+-- NB: both live in `sysex.lua`, as the `pgm_layout` and `saved_to_mem` sections
+local pgm_layout = nd2_sysex.pgm_layout
+local saved_to_mem = nd2_sysex.saved_to_mem
 
 include('librarian/lib/core')
 
@@ -35,6 +39,15 @@ function nd2.make_pgm_list()
   return pgm_list
 end
 
+-- NB: `pgm_id` is the index in `nd2.make_pgm_list()`, all of those are 1-based
+function nd2.pgm_id_to_bank_pgm(pgm_id)
+  return math.floor((pgm_id - 1) / nd2.NB_PGM_PER_BANK) + 1, mod1(pgm_id, nd2.NB_PGM_PER_BANK)
+end
+
+function nd2.bank_pgm_to_pgm_id(bank, pgm)
+  return (bank - 1) * nd2.NB_PGM_PER_BANK + pgm
+end
+
 
 -- ------------------------------------------------------------------------
 -- global params
@@ -61,6 +74,15 @@ nd2.GLOBAL_PARAM_PROPS = {
 -- voice params
 
 nd2.NB_VOICES = 6
+
+-- NB: values of the `voice` focus CC, for voices 1-6
+-- (they're `util.round((v - 1) * 127 / (nd2.NB_VOICES - 1))`)
+nd2.VOICE_FOCUS_CC_VALS = {0, 26, 51, 77, 102, 127}
+
+nd2.VOICE_FOCUS_CC_VAL_TO_VOICE = {}
+for v, cc_val in ipairs(nd2.VOICE_FOCUS_CC_VALS) do
+  nd2.VOICE_FOCUS_CC_VAL_TO_VOICE[cc_val] = v
+end
 
 -- NB: can seem redundant w/ `nd2.VOICE_PARAM_PROPS`, this is just the display order of params (as maps don't preserve order)
 nd2.VOICE_PARAMS = {
@@ -181,6 +203,7 @@ nd2.VOICE_PARAM_PROPS = {
   noise_amp_eg_d_lo = {
     disp = "Noise Decay Lo",
     cc = 22,
+    fmt = nd2_fmt.format_basic_clamped,
   },
 
   -- tone OSC
@@ -220,6 +243,15 @@ nd2.VOICE_PARAM_PROPS = {
       local half_step = 64 << 7
       return math.floor(v) + half_step
     end,
+    -- NB: inverse of `outfn`
+    infn = function(v)
+      local half_step = ((v >> 7) & 64) ~= 0
+      return (v & 127) + (half_step and 0.5 or 0)
+    end,
+    -- NB: the dump stores the pitch in half steps
+    from_stored = function(stored)
+      return stored / 2
+    end,
   },
   tone_timbre_eg_d = {
     disp = "Tone Timbre Decay",
@@ -229,6 +261,7 @@ nd2.VOICE_PARAM_PROPS = {
   tone_punch = {
     disp = "Tone Punch",
     cc = 48,
+    fmt = nd2_fmt.format_5,
   },
   tone_amp_eg_d_type = {
     disp = "Tone Decay Type",
@@ -245,6 +278,7 @@ nd2.VOICE_PARAM_PROPS = {
   tone_amp_eg_d_low = {
     disp = "Tone Decay Lo",
     cc = 51,
+    fmt = nd2_fmt.format_basic_clamped,
   },
   tone_timbre = {
     disp = "Tone Timbre",
@@ -273,6 +307,10 @@ nd2.VOICE_PARAM_PROPS = {
   click_type = {
     disp = "Click Type",
     cc = 57,
+    opts = nd2_fmt.CLICK_TYPES,
+    outfn = function(v)
+      return nd2_fmt.CLICK_TYPES_CC_VALS[nd2_fmt.CLICK_TYPES[v]]
+    end,
   },
 
   -- mixer
@@ -291,11 +329,16 @@ nd2.VOICE_PARAM_PROPS = {
   fx_dist_type = {
     disp = "Dist Type",
     cc = 24,
+    opts = nd2_fmt.DIST_TYPES,
+    outfn = function(v)
+      return nd2_fmt.DIST_TYPES_CC_VALS[nd2_fmt.DIST_TYPES[v]]
+    end,
   },
   -- fx - eq
   fx_eq_freq = {
     disp = "EQ Frequency",
     cc = 25,
+    fmt = nd2_fmt.format_eq_freq,
   },
   fx_eq_gain = {
     disp = "EQ Gain",
@@ -306,15 +349,34 @@ nd2.VOICE_PARAM_PROPS = {
   fx_echo_fdbk = {
     disp = "Echo Feedback",
     cc = 27,
+    fmt = nd2_fmt.format_echo_fdbk,
   },
   fx_echo = {
     disp = "Echo Amount",
     cc = 28,
+    fmt = nd2_fmt.format_20,
   },
   fx_echo_bpm = {
     disp = "Echo BPM",
-    cc14 = {29, 61},
-    max = nd2.CC14_RESOLUTION,
+    -- NB: this one is extra weird
+    -- the nd2 sends the LSB (CC #61) first, and applies the value when it gets the MSB (CC #29)
+    -- so, like for `tone_pitch`, this is in the order of arrival, w/ the halves swapped in `outfn` / `infn`
+    -- the value is `(bpm - 30) << 4`: the 4 lowest bits (fractions of a bpm) are always 0, except for tap tempo
+    cc14 = {61, 29},
+    min = 30,
+    max = 600,
+    fmt = nd2_fmt.format_bpm,
+    outfn = function(bpm)
+      local v = bpm - 30
+      return (((v & 7) << 4) << 7) | (v >> 3)
+    end,
+    infn = function(v)
+      local lsb, msb = v >> 7, v & 127
+      return ((msb << 3) | (lsb >> 4)) + 30
+    end,
+    from_stored = function(stored)
+      return stored + 30
+    end,
   },
 }
 
@@ -337,6 +399,68 @@ for _, pp in pairs(nd2.VOICE_PARAM_PROPS) do
   if pp.opts and pp.outfn and not pp.infn then
     pp.infn = opts_infn(pp.opts, pp.outfn)
   end
+end
+
+
+-- ------------------------------------------------------------------------
+-- pgm dumps
+
+-- NB: the decays and the bend time are not stored the same way in the saved dump of a program and in memory
+-- (which is what the nd2 displays), they go through a curve (see `saved_to_mem`)
+local SAVED_CURVES = {
+  noise_amp_eg_d = 'decay',
+  tone_amp_eg_d = 'decay',
+  noise_amp_eg_d_lo = 'lo',
+  tone_amp_eg_d_low = 'lo',
+  tone_bend_time = 'bend',
+}
+
+-- NB: the raw values of a voice in the saved dump of a program -> what they'd be in memory
+-- the ones we can't tell are not in the result
+function nd2.saved_to_memory(stored)
+  local mem = {}
+  for p, val in pairs(stored) do
+    local curve = saved_to_mem[SAVED_CURVES[p]]
+    mem[p] = curve and curve[val + 1] or val
+  end
+
+  -- the timbre decay depends on the wave: it's the same in both for the first ones, follows the decay curve for the
+  -- last ones, and a 3rd curve for the 2 in between (C1, C2) that we know too little about
+  local wave = stored.tone_wave
+  if wave >= saved_to_mem.first_wave_with_decay_timbre then
+    mem.tone_timbre_eg_d = saved_to_mem.decay[stored.tone_timbre_eg_d + 1] or stored.tone_timbre_eg_d
+  elseif wave >= 21 then
+    mem.tone_timbre_eg_d = nil
+  end
+
+  -- the saved dumps have PH click types (18 to 26) that show as C ones in memory (19 -> 28), at least in the few
+  -- cases we know of, not enough to tell if that's always the case
+  if stored.click_type >= 18 and stored.click_type <= 26 then
+    mem.click_type = nil
+  end
+
+  return mem
+end
+
+-- NB: the norns value of a param, from its raw value in a pgm dump (see `pgm_layout`)
+-- the nd2 splits the range of a CC into `n` buckets (one per raw value) and sends `ceil(stored * 127 / (n - 1))`
+-- for a raw value, so we go through the CC to get what we'd have received (e.g. the closest option for `opts` params)
+function nd2.norns_value_from_stored(p, stored)
+  local pp = nd2.VOICE_PARAM_PROPS[p]
+  if pp.from_stored then
+    return pp.from_stored(stored)
+  end
+
+  local n = pgm_layout.fields[p].n
+  local cc = 0
+  if n > 1 then
+    cc = math.min(127, math.ceil(stored * 127 / (n - 1)))
+  end
+
+  if pp.infn then
+    return pp.infn(cc)
+  end
+  return cc
 end
 
 

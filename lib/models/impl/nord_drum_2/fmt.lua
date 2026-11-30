@@ -3,53 +3,74 @@ local nd2_fmt = {}
 
 -- ------------------------------------------------------------------------
 
-function nd2_fmt.format_balance(param)
-  local v = param:get()
-  local v2 = v - 64
+-- NB: the nd2 splits the 0-127 range of a CC into `n` equal buckets, one per value of the param
+-- (e.g. `n` = 49 for -24..+24): `step = floor(cc * n / 128)`
+-- measured from the pgm dumps, it's not `linlin(0, 127, 0, n-1)`, which differs for ~30% of the CCs
+local function cc_to_step(cc, n)
+  return math.floor(cc * n / 128)
+end
 
-  local noise = 20
-  local tone = 20
-
-  if v2 < 0 then
-    tone = tone - util.round(util.linlin(0, 64, 0, 20, math.abs(v2)))
-  else
-    noise = noise - util.round(util.linlin(0, 64, 0, 20, v2))
+local function signed(v)
+  if v > 0 then
+    return "+"..v
   end
+  return v
+end
+
+-- NB: 0-40, 20 being the center
+function nd2_fmt.format_balance(param)
+  local step = cc_to_step(param:get(), 41)
+
+  local noise = 20 - math.max(0, step - 20)
+  local tone = 20 - math.max(0, 20 - step)
 
   return noise .. "-" .. tone
 end
 
 function nd2_fmt.format_basic(param)
-  local value = param:get()
-  return math.floor(util.linlin(0, 127, 0, 50, value))
+  return cc_to_step(param:get(), 51)
+end
+
+function nd2_fmt.format_5(param)
+  return cc_to_step(param:get(), 6)
 end
 
 function nd2_fmt.format_20(param)
-  local value = param:get()
-  return math.floor(util.linlin(0, 127, 0, 20, value))
+  return cc_to_step(param:get(), 21)
 end
 
 function nd2_fmt.format_50_bp(param)
-  local value = param:get()
-  local scaled = math.floor(util.linlin(0, 127, -50, 50, value))
-  if scaled > 0 then
-    return "+"..scaled
-  end
-  return scaled
+  return signed(cc_to_step(param:get(), 101) - 50)
 end
 
 function nd2_fmt.format_24_bp(param)
-  local value = param:get()
-  local scaled = math.floor(util.linlin(0, 127, -24, 24, value))
-  if scaled > 0 then
-    return "+"..scaled
-  end
-  return scaled
+  return signed(cc_to_step(param:get(), 49) - 24)
 end
 
 function nd2_fmt.format_99(param)
-  local value = param:get()
-  return math.floor(util.linlin(0, 127, 0, 99, value))
+  return cc_to_step(param:get(), 100)
+end
+
+-- NB: displays 0-50, but the last CCs map to a 52nd value (the dumps hold 0-51)
+function nd2_fmt.format_basic_clamped(param)
+  return math.min(50, cc_to_step(param:get(), 52))
+end
+
+-- NB: 0-20, then `REP1` to `REP9`
+function nd2_fmt.format_echo_fdbk(param)
+  local step = cc_to_step(param:get(), 30)
+  if step <= 20 then
+    return step
+  end
+  return "REP" .. (step - 20)
+end
+
+function nd2_fmt.format_eq_freq(param)
+  return nd2_fmt.EQ_FREQS[cc_to_step(param:get(), 51) + 1]
+end
+
+function nd2_fmt.format_bpm(param)
+  return param:get()
 end
 
 function nd2_fmt.format_pitch(param)
@@ -225,9 +246,12 @@ nd2_fmt.NOISE_FILTER_TYPES_CC_VALS = {
   HPhc = 127,
 }
 
+-- NB: in the order of the values of the param (which is the order of `CLICK_TYPES_CC_VALS`)
 nd2_fmt.CLICK_TYPES = {
   "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9",
-  "P1", "P2",
+  "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9",
+  "PH1", "PH2", "PH3", "PH4", "PH5", "PH6", "PH7", "PH8", "PH9",
+  "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9",
 }
 
 nd2_fmt.CLICK_TYPES_CC_VALS = {
@@ -243,23 +267,23 @@ nd2_fmt.NOISE_ATTACK_MODES = {
   'Clap1', 'Clap2', 'Clap3', 'Clap4', 'Clap5', 'Clap6', 'Clap7', 'Clap8', 'Clap9'
 }
 
--- nd2_fmt.EQ_FREQS = {
---   "50" = 0,
---   "70" = 3,
---   "80" = 6,
---   "100" = 8,
---   "120" = 11,
---   "150" = 13,
---   "170" = 16,
---   "200" = 18,
---   "230" = 21,
---   "260" = 23,
---   "330" = 28,
---   "380" = 31,
---   "420" = 34,
---   "470" = 36,
---   "470" = 36,
--- }
+nd2_fmt.DIST_TYPES = {
+  "drv", "srr", "ring",
+}
+
+nd2_fmt.DIST_TYPES_CC_VALS = {
+  drv = 0, srr = 64, ring = 127,
+}
+
+-- NB: in the order of the values of the param, the ones >= 1000 Hz are in kHz
+nd2_fmt.EQ_FREQS = {
+  "50", "70", "80", "100", "120", "150", "170", "200", "230", "260",
+  "300", "330", "380", "420", "470", "520", "580", "640", "710", "780",
+  "860", "950", "1.0", "1.1", "1.3", "1.4", "1.5", "1.7", "1.8", "2.0",
+  "2.2", "2.4", "2.6", "2.8", "3.1", "3.3", "3.7", "4.0", "4.3", "4.7",
+  "5.1", "5.6", "6.1", "6.6", "7.2", "7.9", "8.6", "9.3", "10.0", "11.0",
+  "12.0",
+}
 
 
 -- ------------------------------------------------------------------------
