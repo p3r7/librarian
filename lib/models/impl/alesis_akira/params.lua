@@ -7,18 +7,22 @@ local akira_params = {}
 -- pgm / params
 
 akira_params.PARAMS = { "X", "Y", "Z" }
+
+akira_params.DEFAULT_CCS = {
+  X = 45,
+  Y = 78,
+  Z = 93,
+}
+
 akira_params.PARAMS_PROPS = {
   X = {
-    cc = 45,
-    fmt = AlesisAkira.fmt,
+    cc = akira_params.DEFAULT_CCS.X,
   },
   Y = {
-    cc = 78,
-    fmt = AlesisAkira.fmt,
+    cc = akira_params.DEFAULT_CCS.Y,
   },
   Z = {
-    cc = 93,
-    fmt = AlesisAkira.fmt,
+    cc = akira_params.DEFAULT_CCS.Z,
   },
 }
 
@@ -336,15 +340,20 @@ akira_params.PGM_LIST = {
   },
 }
 
+
+-- ------------------------------------------------------------------------
+-- pgm list (norns option param entries; 1-based index i <-> device pgm i-1)
+
 function akira_params.make_pgm_list()
   local pgm_list = {}
   -- system presets (RO)
-  for i, pgm_props in pairs(akira_params.PGM_LIST) do
-    table.insert(pgm_list, i.." - "..pgm_props.name)
+  for i = 0, 49 do
+    local pgm_props = akira_params.PGM_LIST[i]
+    table.insert(pgm_list, string.format("%02d - %s", i, pgm_props.name))
   end
   -- user presets   (RW)
-  for pgm=50,100 do
-    table.insert(pgm_list, i.." - User #"..(pgm-49))
+  for i = 50, 99 do
+    table.insert(pgm_list, string.format("%02d - User #%d", i, i - 49))
   end
   return pgm_list
 end
@@ -361,14 +370,16 @@ end
 -- ------------------------------------------------------------------------
 -- fmt
 
--- NB: this function returns a param formatter fn w/ `hw` & `knob` injected in its context so that we can query the current pgm
+-- NB: this function returns a param formatter fn w/ `hw` & `knob` injected in its context
+-- -> so that we can label the knob according to the current pgm
 function akira_params.make_fmt(hw, knob)
   return function(param)
-    local knob_name = akira_params.param_id(hw.pgm, knob)
+    local v = param:get()
+    local knob_name = akira_params.param_name(hw.pgm, knob)
     if knob_name then
       return knob_name .. " " .. v
     end
-    return v
+    return tostring(v)
   end
 end
 

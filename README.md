@@ -56,11 +56,31 @@ if connected to norns over USB, you don't hve to configure the `device` as `"Art
 
 #### Alesis Akira (`alesis_akira`)
 
-WARN: very wip, untested
-
 [implem](./lib/models/alesis_akira.lua), [manual (PDF)](https://archive.org/details/manualzz-id-1311965)
 
-a powerful multi effect. rack version of the Ineko, related to the ModFx series.
+a rather complete multi effect. rack version of the Ineko, related to the ModFx series.
+
+the device only speaks pgm change + CC (no sysex).
+
+it has 100 programs: the first half (0-49) are system presets and the 2nd half (50-99) are user presets. the presets can't be overriden.
+
+each of the preset correspond to a different effet and each algorithm only has 3 params. on the front panel those can be accessed with knobs labeled X/Y/Z.
+
+those 3 params are also accessible through midi CC messages.
+
+for the system presets, we display the name of the parameter (retrieved from the user manual) but for user presets, since we can't determine the effect they correspond to, we just label them X/Y/Z.
+
+both pgm changes and knob edits are bilateral (the device echoes out so norns and the device are always in sync).
+
+(in fact it tends to echo those messages twice, for some reason...)
+
+the X/Y/Z CC numbers are user-assignable & held in the device's own memory (hold the "MIDI" button & turn the knobs to see/set them).
+
+| param  | type | mandatory | default (model) value | comment                                   |
+|--------|------|-----------|-----------------------|-------------------------------------------|
+| `cc_x` | int  | :x:       | `45`                  | CC number assigned to the X knob (device) |
+| `cc_y` | int  | :x:       | `78`                  | CC number assigned to the Y knob (device) |
+| `cc_z` | int  | :x:       | `93`                  | CC number assigned to the Z knob (device) |
 
 
 #### Eventide H3000 (`eventide_h3000`)
