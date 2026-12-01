@@ -5,6 +5,16 @@ local Wingie2 = {}
 local GenericHw = include('librarian/lib/hw')
 setmetatable(Wingie2, {__index = GenericHw})
 
+local KIND = "meng_qi_wingie2"
+local SHORTHAND = "wng2"
+local DISPLAY_NAME = "Meng Qi Wingie2"
+
+
+-- -------------------------------------------------------------------------
+-- deps
+
+local paramutils = include('librarian/lib/paramutils')
+
 
 -- -------------------------------------------------------------------------
 -- global params
@@ -27,7 +37,7 @@ Wingie2.GLOBAL_PARAMS = {
   'global_tuning_offset',
 }
 
-Wingie2.VOICE_PARAM_PROPS = {
+Wingie2.GLOBAL_PARAM_PROPS = {
   left_ch = {
     ch = 16,
     cc = 20,
@@ -67,10 +77,10 @@ Wingie2.VOICE_PARAM_PROPS = {
 
 Wingie2.MODES = {'Polyphony', 'String', 'Bar', 'Cave'}
 Wingie2.MODES_CC_VALS = {
-  'Polyphony' = 0,
-  'String'    = 31,
-  'Bar'       = 64,
-  'Cave'      = 96,
+  Polyphony = 0,
+  String    = 31,
+  Bar       = 64,
+  Cave      = 96,
 }
 
 Wingie2.VOICE_PARAMS = {
@@ -127,7 +137,7 @@ function Wingie2.new(MOD_STATE, id, count, midi_device, ch, nb)
       display_name = DISPLAY_NAME,
       plays_notes  = true,
     },
-    MOD_STATE, id, count, midi_device, ch)
+    MOD_STATE, id, count, midi_device, ch, nb)
   setmetatable(hw, {__index = Wingie2})
 
   hw.left_ch = LEFT_CH
@@ -135,62 +145,82 @@ function Wingie2.new(MOD_STATE, id, count, midi_device, ch, nb)
 
   hw.supports_notes_off = false
 
+  -- NB: `child_hw` is { left + right (primary ch), left, right }
+  hw:add_child('lr')
+  hw:add_child('l', hw.left_ch)
+  hw:add_child('r', hw.right_ch)
+
   return hw
+end
+
+
+-- ------------------------------------------------------------------------
+-- API - conf params
+
+-- conf param -> { field on hw, index in `child_hw` }
+local CH_PARAMS = {
+  left_right_channel = { 'ch',       1 },
+  left_channel       = { 'left_ch',  2 },
+  right_channel      = { 'right_ch', 3 },
+}
+
+function Wingie2:set_hw_param(k, v)
+  local ch_param = CH_PARAMS[k]
+  if ch_param then
+    if not GenericHw.is_valid_ch(v) then
+      return false, "invalid midi channel (expected an int in 1-16)"
+    end
+    self[ch_param[1]] = v
+    self.child_hw[ch_param[2]].ch = v
+    return true
+  end
+
+  return GenericHw.set_hw_param(self, k, v)
 end
 
 
 -- ------------------------------------------------------------------------
 -- API - norns-assignable params
 
+local VOICES = {
+  { id = "lr", desc = "Left + Right" },
+  { id = "l",  desc = "Left" },
+  { id = "r",  desc = "Right" },
+}
+
 function Wingie2:get_nb_params()
-  -- NB: in reality we have 2 `nd2.GLOBAL_PARAMS` for selecting the BANK & the PGM
-  -- ...but we expose them as a single param for convenience
   local nb_global_params = #Wingie2.GLOBAL_PARAMS
 
-  local nb_voices = 2 -- left & right
-
   -- NB: `+ 1` is for the separators
-  local nb_voice_params = (nb_voices * (#Wingie2.VOICE_PARAM_PROPS + CAVE_COUNT + 1))
+  local nb_voice_params = #VOICES * (#Wingie2.VOICE_PARAMS + 1)
 
-  return nb_global_params + nb_voice_params
+  -- left & right only
+  local nb_cave_params = 2 * CAVE_COUNT
+
+  return nb_global_params + nb_voice_params + nb_cave_params
 end
 
 function Wingie2:register_params()
-  paramutils.add_params(o, Wingie2.GLOBAL_PARAM_PROPS, Wingie2.GLOBAL_PARAMS)
+  paramutils.add_params(self, Wingie2.GLOBAL_PARAM_PROPS, Wingie2.GLOBAL_PARAMS)
 
-  local voices = {
-    {
-      id = "lr",
-      desc = "Left + Right",
-      ch = self.ch,
-    }
-    {
-      id = "l",
-      desc = "Left",
-      ch = self.left_ch,
-    },
-    {
-      id = "r",
-      desc = "Right",
-      ch = self.right_ch,
-    },
-  }
-  for _, v in pairs(voices) do
-    local hw = hwutils.cloned(self)
-    hw.fqid = self.fqid..'_'..v.id
-    hw.ch = v.ch
+  for i, v in ipairs(VOICES) do
+    -- NB: `child_hw` is in the same order as `VOICES`
+    local hw = self.child_hw[i]
+
+    params:add_separator(hw.fqid, v.desc)
+
     paramutils.add_params(hw, Wingie2.VOICE_PARAM_PROPS, Wingie2.VOICE_PARAMS)
     if v.id == 'l' or v.id == 'r' then
       local ch = (v.id == 'l') and 14 or 15
-      for i=1,CAVE_COUNT do
-        local p_id = 'cave_'..i
+      for cave=1,CAVE_COUNT do
+        local p_id = 'cave_'..cave
         local p_props = {}
         p_props[p_id] = {
-          disp = v.desc.." Cave "..i,
+          disp = v.desc.." Cave "..cave,
           ch = ch,
-          cc14 = { 23 + (i-1), 55 + (i-1)},
+          cc14 = { 23 + (cave-1), 55 + (cave-1)},
         }
-        paramutils.add_param(hw, p_props, 'cave_'..i)
+        paramutils.add_param(hw, p_props, p_id)
       end
     end
   end
