@@ -124,6 +124,12 @@ the global channel approach works better w/ percusive sequencer scripts (such as
 
 the individual voice channel approach works better w/ melodic sequencers (`awake`, `less_concepts`, `washi`...) & presets in bank `#3`.
 
+edits are bilateral. however, on pgm change we can only trigger a pgm dump of the stored program. so any modified params that didn't get saved won't be in sync.
+
+this can be slightly problematic as unsaved edits do get preserved on the device when we pgm change.
+
+the in-memory state can still be pgm dumped with button combo that has to be performed on the device. norns does re-sync all the params when the user triggers this pgm dump.
+
 
 | param                  | type    | mandatory | default (factory) value    | comment                                                                      |
 |------------------------|---------|-----------|----------------------------|------------------------------------------------------------------------------|
